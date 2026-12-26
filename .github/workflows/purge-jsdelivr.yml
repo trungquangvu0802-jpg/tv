@@ -1,0 +1,20 @@
+name: Purge jsDelivr cache
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'tvq8.m3u'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  purge:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Purge tvq8.m3u on jsDelivr
+        run: |
+          curl -fsSL "https://purge.jsdelivr.net/gh/trungquangvu0802-jpg/tv@main/tvq8.m3u"
+          echo ""
