@@ -73,10 +73,10 @@
     {
       "id": "luxubu",
       "name": "LuXuBu TV",
-      "fileName": "app.luxubu_v1.0.15.apk",
+      "fileName": "app.luxubu_v1.0.20.apk",
       "package": "app.luxubu",
       "versionCode": 16,
-      "versionName": "1.0.15",
+      "versionName": "1.0.20",
       "url": "https://github.com/trungquangvu0802-jpg/tv/releases/download/apps-v1/app.luxubu_v1.0.20.apk",
       "fallbackUrl": "",
       "sha256": "b1de18c04a4dd0ad823776d2417a4fb9f77c71df48c0235a2e034b241636491a",
