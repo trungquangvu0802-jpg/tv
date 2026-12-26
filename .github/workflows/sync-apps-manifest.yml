@@ -1,0 +1,101 @@
+name: Sync apps.json & Purge jsDelivr
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'apps.json'
+  release:
+    types: [published, edited, released]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    if: github.event_name != 'push' || !contains(github.event.head_commit.message, '[skip ci]')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Verify APK links & update size/sha256
+        run: |
+          python3 - <<'EOF'
+          import hashlib, json, sys, urllib.request
+          from pathlib import Path
+
+          p = Path("apps.json")
+          data = json.loads(p.read_text(encoding="utf-8"))
+          changed = False
+          errors = []
+
+          for app in data.get("apps", []):
+              if not app.get("enabled", True):
+                  continue
+              url = (app.get("url") or "").strip()
+              name = app.get("fileName") or app.get("id") or url
+              if not url:
+                  errors.append(f"Thieu url cho {name}")
+                  continue
+
+              req = urllib.request.Request(url, headers={"User-Agent": "TVQ8-Manifest-Sync"})
+              h = hashlib.sha256()
+              total = 0
+              head = b""
+              try:
+                  with urllib.request.urlopen(req, timeout=120) as resp:
+                      while True:
+                          chunk = resp.read(1024 * 1024)
+                          if not chunk:
+                              break
+                          if len(head) < 4:
+                              head += chunk[: 4 - len(head)]
+                          h.update(chunk)
+                          total += len(chunk)
+              except Exception as e:
+                  errors.append(f"Loi tai {name}: {e}")
+                  continue
+
+              if head != b"PK\x03\x04":
+                  errors.append(f"{name}: khong phai APK/ZIP hop le (header={head!r})")
+                  continue
+
+              digest = h.hexdigest().lower()
+              if app.get("size") != total or (app.get("sha256") or "").lower() != digest:
+                  print(f"[UPDATE] {name}: size {app.get('size')} -> {total}, sha256 -> {digest}")
+                  app["size"] = total
+                  app["sha256"] = digest
+                  changed = True
+              else:
+                  print(f"[OK] {name}: khong doi ({total} B)")
+
+          if changed:
+              p.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+          if errors:
+              for err in errors:
+                  print("[ERROR]", err, file=sys.stderr)
+              sys.exit(1)
+          EOF
+
+      - name: Commit updated apps.json
+        run: |
+          if ! git diff --quiet apps.json; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add apps.json
+            git commit -m "chore: update apps.json size/sha256 [skip ci]"
+            git push origin main
+            sleep 5
+          else
+            echo "No metadata change needed."
+          fi
+
+      - name: Purge jsDelivr cache
+        run: |
+          curl -fsS "https://purge.jsdelivr.net/gh/trungquangvu0802-jpg/tv@main/apps.json"
+          echo ""
