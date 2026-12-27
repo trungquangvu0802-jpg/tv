@@ -1,4 +1,4 @@
-name: Sync apps.json & Purge jsDelivr
+name: Sync apps manifest
 
 on:
   push:
@@ -12,90 +12,320 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: sync-apps-manifest
+  cancel-in-progress: false
+
 jobs:
   sync:
-    if: github.event_name != 'push' || !contains(github.event.head_commit.message, '[skip ci]')
+    if: github.event_name != 'release' || github.event.release.tag_name == 'apps-v1'
     runs-on: ubuntu-latest
+    env:
+      RELEASE_TAG: apps-v1
+      MANIFEST_PATH: apps.json
+      DEFAULT_MAX_SDK: '36'
+
     steps:
-      - name: Checkout repo
+      - name: Checkout main
         uses: actions/checkout@v4
         with:
           ref: main
 
-      - name: Verify APK links & update size/sha256
+      - name: Ensure aapt2 or aapt is available
         run: |
-          python3 - <<'EOF'
-          import hashlib, json, sys, urllib.request
-          from pathlib import Path
-
-          p = Path("apps.json")
-          data = json.loads(p.read_text(encoding="utf-8"))
-          changed = False
-          errors = []
-
-          for app in data.get("apps", []):
-              if not app.get("enabled", True):
-                  continue
-              url = (app.get("url") or "").strip()
-              name = app.get("fileName") or app.get("id") or url
-              if not url:
-                  errors.append(f"Thieu url cho {name}")
-                  continue
-
-              req = urllib.request.Request(url, headers={"User-Agent": "TVQ8-Manifest-Sync"})
-              h = hashlib.sha256()
-              total = 0
-              head = b""
-              try:
-                  with urllib.request.urlopen(req, timeout=120) as resp:
-                      while True:
-                          chunk = resp.read(1024 * 1024)
-                          if not chunk:
-                              break
-                          if len(head) < 4:
-                              head += chunk[: 4 - len(head)]
-                          h.update(chunk)
-                          total += len(chunk)
-              except Exception as e:
-                  errors.append(f"Loi tai {name}: {e}")
-                  continue
-
-              if head != b"PK\x03\x04":
-                  errors.append(f"{name}: khong phai APK/ZIP hop le (header={head!r})")
-                  continue
-
-              digest = h.hexdigest().lower()
-              if app.get("size") != total or (app.get("sha256") or "").lower() != digest:
-                  print(f"[UPDATE] {name}: size {app.get('size')} -> {total}, sha256 -> {digest}")
-                  app["size"] = total
-                  app["sha256"] = digest
-                  changed = True
-              else:
-                  print(f"[OK] {name}: khong doi ({total} B)")
-
-          if changed:
-              p.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-
-          if errors:
-              for err in errors:
-                  print("[ERROR]", err, file=sys.stderr)
-              sys.exit(1)
-          EOF
-
-      - name: Commit updated apps.json
-        run: |
-          if ! git diff --quiet apps.json; then
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add apps.json
-            git commit -m "chore: update apps.json size/sha256 [skip ci]"
-            git push origin main
-            sleep 5
-          else
-            echo "No metadata change needed."
+          for d in "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}" "/usr/local/lib/android/sdk"; do
+            if [ -n "$d" ] && [ -d "$d/build-tools" ] && find "$d/build-tools" -maxdepth 2 -type f \( -name aapt2 -o -name aapt \) 2>/dev/null | grep -q .; then
+              echo "Found Android build-tools in $d"
+              exit 0
+            fi
+          done
+          if command -v aapt2 >/dev/null 2>&1 || command -v aapt >/dev/null 2>&1; then
+            echo "Found system aapt/aapt2."
+            exit 0
           fi
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq aapt
+
+      - name: Auto-discover APKs and sync apps.json
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import pathlib
+          import re
+          import shutil
+          import subprocess
+          import sys
+          import tempfile
+          import urllib.request
+          from datetime import datetime, timezone
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          tag = os.environ["RELEASE_TAG"]
+          manifest_path = pathlib.Path(os.environ["MANIFEST_PATH"])
+          default_max_sdk = int(os.environ.get("DEFAULT_MAX_SDK", "36"))
+          token = os.environ["GITHUB_TOKEN"]
+
+          def find_aapt():
+              candidates = []
+              for root in (
+                  os.environ.get("ANDROID_HOME"),
+                  os.environ.get("ANDROID_SDK_ROOT"),
+                  "/usr/local/lib/android/sdk",
+              ):
+                  if not root:
+                      continue
+                  bt = pathlib.Path(root) / "build-tools"
+                  if not bt.is_dir():
+                      continue
+                  for tool_name in ("aapt2", "aapt"):
+                      for p in bt.glob(f"*/{tool_name}"):
+                          if p.is_file() and os.access(p, os.X_OK):
+                              ver = tuple(int(x) for x in re.findall(r"\d+", p.parent.name))
+                              pref = 1 if tool_name == "aapt2" else 0
+                              candidates.append((pref, ver, str(p)))
+              if candidates:
+                  candidates.sort(reverse=True)
+                  return candidates[0][2]
+              return shutil.which("aapt2") or shutil.which("aapt")
+
+          def sha256_file(path):
+              h = hashlib.sha256()
+              with open(path, "rb") as f:
+                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          def clean_label_from_filename(file_name):
+              stem = re.sub(r"\.apk$", "", file_name, flags=re.I)
+              stem = re.sub(r"([._-]?v?\d+(?:\.\d+)+)$", "", stem, flags=re.I)
+              return stem.replace("_", " ").replace("-", " ").strip() or file_name
+
+          def make_id(file_name, pkg, used_ids):
+              stem = re.sub(r"\.apk$", "", file_name, flags=re.I)
+              stem = re.sub(r"([._-]?v?\d+(?:\.\d+)+)$", "", stem, flags=re.I)
+              if re.match(r"^(com|org|net|vn|app|io)\.", stem, re.I):
+                  base_raw = pkg.split(".")[-1]
+              else:
+                  base_raw = stem
+              base = re.sub(r"[^a-z0-9]+", "-", base_raw.lower()).strip("-")
+              if not base or base in ("app", "base", "release", "signed", "apk"):
+                  base = re.sub(r"[^a-z0-9]+", "-", pkg.split(".")[-1].lower()).strip("-")
+              if not base:
+                  base = "app"
+              candidate = base
+              n = 2
+              while candidate in used_ids:
+                  candidate = f"{base}-{n}"
+                  n += 1
+              used_ids.add(candidate)
+              return candidate
+
+          def parse_apk(aapt_bin, apk_path, file_name):
+              res = subprocess.run(
+                  [aapt_bin, "dump", "badging", str(apk_path)],
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.PIPE,
+                  timeout=60,
+              )
+              out = res.stdout.decode("utf-8", errors="replace")
+              if res.returncode != 0 or not out:
+                  err = res.stderr.decode("utf-8", errors="replace").strip()
+                  raise RuntimeError(f"Khong doc duoc metadata tu {file_name}: {err[:300]}")
+
+              m_pkg = re.search(r"package:\s+name='([^']+)'", out)
+              m_vc = re.search(r"\bversionCode='(\d+)'", out)
+              m_vn = re.search(r"\bversionName='([^']*)'", out)
+              m_min = re.search(r"^(?:minSdkVersion|sdkVersion):'([^']+)'", out, re.M)
+              m_lbl_vi = re.search(r"^application-label-vi:'([^']+)'", out, re.M)
+              m_lbl = re.search(r"^application-label:'([^']+)'", out, re.M)
+
+              if not m_pkg or not m_vc:
+                  raise RuntimeError(f"Thieu package/versionCode trong {file_name}")
+
+              min_sdk = int(m_min.group(1)) if (m_min and m_min.group(1).isdigit()) else 21
+              label = (
+                  m_lbl_vi.group(1).strip()
+                  if m_lbl_vi
+                  else (m_lbl.group(1).strip() if m_lbl else clean_label_from_filename(file_name))
+              )
+              return {
+                  "package": m_pkg.group(1).strip(),
+                  "versionCode": int(m_vc.group(1)),
+                  "versionName": m_vn.group(1).strip() if m_vn else "1.0",
+                  "minSdk": min_sdk,
+                  "label": label or clean_label_from_filename(file_name),
+              }
+
+          aapt_bin = find_aapt()
+          if not aapt_bin:
+              raise RuntimeError("Khong tim thay aapt2/aapt tren runner!")
+          print(f"Using tool: {aapt_bin}")
+
+          api_url = f"https://api.github.com/repos/{repo}/releases/tags/{tag}"
+          req = urllib.request.Request(
+              api_url,
+              headers={
+                  "Accept": "application/vnd.github+json",
+                  "Authorization": f"Bearer {token}",
+                  "X-GitHub-Api-Version": "2022-11-28",
+                  "User-Agent": "sync-apps-manifest",
+              },
+          )
+          with urllib.request.urlopen(req, timeout=30) as resp:
+              release = json.loads(resp.read().decode("utf-8"))
+
+          assets = [
+              a for a in release.get("assets", [])
+              if a.get("name", "").lower().endswith(".apk")
+          ]
+          if not assets:
+              print(f"::warning::Khong co file .apk nao trong release {tag}")
+              sys.exit(0)
+
+          with open(manifest_path, "r", encoding="utf-8") as f:
+              data = json.load(f)
+          if not isinstance(data, dict) or not isinstance(data.get("apps"), list):
+              raise RuntimeError("Cau truc apps.json khong hop le (can object chua mang 'apps').")
+
+          old_snapshot = json.dumps(data, sort_keys=True, ensure_ascii=False)
+          apps = data["apps"]
+          existing_files = {a.get("fileName") for a in apps if a.get("fileName")}
+
+          parsed_apks = []
+          with tempfile.TemporaryDirectory() as tmp:
+              tmp_dir = pathlib.Path(tmp)
+              for idx, asset in enumerate(assets):
+                  fname = asset["name"]
+                  url = asset["browser_download_url"]
+                  apk_path = tmp_dir / f"{idx}.apk"
+                  print(f"Downloading {fname}...")
+                  subprocess.run(
+                      ["curl", "-fsSL", "--retry", "3", "--retry-delay", "2", "-o", str(apk_path), url],
+                      check=True,
+                  )
+                  meta = parse_apk(aapt_bin, apk_path, fname)
+                  meta.update({
+                      "fileName": fname,
+                      "url": url,
+                      "size": apk_path.stat().st_size,
+                      "sha256": sha256_file(apk_path),
+                      "updatedAt": asset.get("updated_at", ""),
+                  })
+                  print(
+                      f"  [APK] {fname} | pkg={meta['package']} | "
+                      f"vc={meta['versionCode']} | vn={meta['versionName']} | "
+                      f"minSdk={meta['minSdk']} | size={meta['size']}"
+                  )
+                  parsed_apks.append(meta)
+
+          # Neu co nhieu APK trung package trong apps-v1 -> chon ban versionCode cao nhat
+          by_pkg = {}
+          for item in parsed_apks:
+              by_pkg.setdefault(item["package"], []).append(item)
+
+          selected = []
+          for pkg, items in by_pkg.items():
+              items.sort(
+                  key=lambda x: (
+                      x["versionCode"],
+                      1 if x["fileName"] in existing_files else 0,
+                      x["updatedAt"],
+                  ),
+                  reverse=True,
+              )
+              selected.append(items[0])
+              if len(items) > 1:
+                  skipped = ", ".join(f"{x['fileName']} (vc={x['versionCode']})" for x in items[1:])
+                  print(f"::warning::Trung package {pkg}; chon {items[0]['fileName']} (vc={items[0]['versionCode']}), bo qua: {skipped}")
+
+          by_pkg_sel = {x["package"]: x for x in selected}
+          by_file_sel = {x["fileName"]: x for x in selected}
+          matched_pkgs = set()
+
+          # Cap nhat app da co
+          for entry in apps:
+              hit = by_pkg_sel.get(entry.get("package", "")) or by_file_sel.get(entry.get("fileName", ""))
+              if not hit:
+                  print(f"::warning::Khong thay APK trong {tag} cho '{entry.get('id', entry.get('fileName'))}' ({entry.get('package', '')})")
+                  continue
+              matched_pkgs.add(hit["package"])
+
+              entry["fileName"] = hit["fileName"]
+              entry["package"] = hit["package"]
+              entry["versionCode"] = hit["versionCode"]
+              entry["versionName"] = hit["versionName"]
+              entry["url"] = hit["url"]
+              entry["sha256"] = hit["sha256"]
+              entry["size"] = hit["size"]
+              try:
+                  old_min = int(entry.get("minSdk", 0))
+              except (TypeError, ValueError):
+                  old_min = 0
+              entry["minSdk"] = max(old_min, hit["minSdk"]) if old_min > 0 else hit["minSdk"]
+
+          # Tu chen app moi
+          used_ids = {a.get("id", "") for a in apps if a.get("id")}
+          max_order = max(
+              (int(a.get("order", 0)) for a in apps if str(a.get("order", "")).isdigit()),
+              default=0,
+          )
+          for hit in sorted(selected, key=lambda x: x["fileName"].lower()):
+              if hit["package"] in matched_pkgs:
+                  continue
+              max_order += 1
+              new_id = make_id(hit["fileName"], hit["package"], used_ids)
+              apps.append({
+                  "id": new_id,
+                  "name": hit["label"],
+                  "fileName": hit["fileName"],
+                  "package": hit["package"],
+                  "versionCode": hit["versionCode"],
+                  "versionName": hit["versionName"],
+                  "url": hit["url"],
+                  "fallbackUrl": "",
+                  "sha256": hit["sha256"],
+                  "size": hit["size"],
+                  "minSdk": hit["minSdk"],
+                  "maxSdk": default_max_sdk,
+                  "order": max_order,
+                  "enabled": True,
+                  "autoInstallAfterReset": True,
+              })
+              print(
+                  f"[NEW] Da them {new_id}: {hit['package']} "
+                  f"v{hit['versionName']} (vc={hit['versionCode']}, minSdk={hit['minSdk']})"
+              )
+
+          new_snapshot = json.dumps(data, sort_keys=True, ensure_ascii=False)
+          if new_snapshot != old_snapshot:
+              if "updatedAt" in data:
+                  data["updatedAt"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+              with open(manifest_path, "w", encoding="utf-8") as f:
+                  json.dump(data, f, indent=2, ensure_ascii=False)
+                  f.write("\n")
+              print("[OK] Da cap nhat apps.json.")
+          else:
+              print("[OK] apps.json da khop san, khong can commit.")
+          PY
+
+      - name: Commit and push apps.json
+        run: |
+          if git diff --quiet -- "${MANIFEST_PATH}"; then
+            echo "No changes to ${MANIFEST_PATH}."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- "${MANIFEST_PATH}"
+          git commit -m "chore: auto-sync apps.json from release ${RELEASE_TAG}"
+          git pull --rebase origin main
+          git push origin main
 
       - name: Purge jsDelivr cache
         run: |
-          curl -fsS "https://purge.jsdelivr.net/gh/trungquangvu0802-jpg/tv@main/apps.json"
+          curl -fsS "https://purge.jsdelivr.net/gh/${GITHUB_REPOSITORY}@main/${MANIFEST_PATH}" || true
           echo ""
